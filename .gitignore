@@ -1,3 +1,9 @@
 /warpscout
 /warpscout-account.json
 /warpscout-report-*.txt
+/gui/target
+/dist
+/gui-core
+/build-macos
+/pkg
+/Warpscout.app

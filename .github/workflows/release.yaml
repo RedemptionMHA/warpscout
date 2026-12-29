@@ -4,9 +4,17 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without v (for example 0.19.1)"
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
 
 jobs:
   build:
@@ -39,7 +47,7 @@ jobs:
         run: |
           BIN=warpscout
           [ "$GOOS" = windows ] && BIN=warpscout.exe
-          go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME#v}" -o "$BIN" .
+          go build -trimpath -ldflags="-s -w -X main.version=${RELEASE_TAG#v}" -o "$BIN" .
           echo "BIN=$BIN" >> "$GITHUB_ENV"
 
       - name: Compress (linux only)
@@ -48,7 +56,7 @@ jobs:
 
       - name: Package
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           NAME="warpscout_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}"
           if [ "${{ matrix.goos }}" = windows ]; then
             zip "$NAME.zip" "$BIN"; echo "ASSET=$NAME.zip" >> "$GITHUB_ENV"
@@ -61,25 +69,164 @@ jobs:
           name: ${{ env.ASSET }}
           path: ${{ env.ASSET }}
 
+  build-gui:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, rust_target: x86_64-unknown-linux-gnu }
+          - { goos: windows, goarch: amd64, rust_target: x86_64-pc-windows-gnu }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build core for embedding
+        env:
+          CGO_ENABLED: 0
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          BIN=warpscout
+          [ "$GOOS" = windows ] && BIN=warpscout.exe
+          mkdir -p gui-core
+          go build -trimpath -ldflags="-s -w -X main.version=${RELEASE_TAG#v}" -o "gui-core/$BIN" .
+          echo "WARPSCOUT_CORE_BIN=$PWD/gui-core/$BIN" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install MinGW linker
+        if: matrix.goos == 'windows'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+
+      - name: Build GUI
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: |
+          cargo build --release --locked \
+            --manifest-path gui/Cargo.toml \
+            --target ${{ matrix.rust_target }}
+
+      - name: Package portable GUI
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          NAME="warpscout_gui_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}"
+          mkdir -p pkg
+          if [ "${{ matrix.goos }}" = windows ]; then
+            cp "gui/target/${{ matrix.rust_target }}/release/warpscout-gui.exe" pkg/
+            (cd pkg && zip "../${NAME}.zip" warpscout-gui.exe)
+            echo "ASSET=${NAME}.zip" >> "$GITHUB_ENV"
+          else
+            cp "gui/target/${{ matrix.rust_target }}/release/warpscout-gui" pkg/
+            tar czf "${NAME}.tar.gz" -C pkg warpscout-gui
+            echo "ASSET=${NAME}.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+
+  build-gui-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build universal macOS app
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          mkdir -p gui-core build-macos pkg
+
+          for ARCH in arm64 amd64; do
+            GOOS=darwin GOARCH="$ARCH" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "gui-core/warpscout-${ARCH}" .
+          done
+
+          build_slice() {
+            local rust_target="$1"
+            local goarch="$2"
+            WARPSCOUT_CORE_BIN="$PWD/gui-core/warpscout-${goarch}" \
+              cargo build --release --locked \
+                --manifest-path gui/Cargo.toml \
+                --target "$rust_target"
+            cp "gui/target/${rust_target}/release/warpscout-gui" \
+              "build-macos/warpscout-gui-${rust_target}"
+          }
+
+          build_slice aarch64-apple-darwin arm64
+          build_slice x86_64-apple-darwin amd64
+
+          APP="pkg/Warpscout.app"
+          mkdir -p "$APP/Contents/MacOS"
+          lipo -create \
+            build-macos/warpscout-gui-aarch64-apple-darwin \
+            build-macos/warpscout-gui-x86_64-apple-darwin \
+            -output "$APP/Contents/MacOS/warpscout-gui"
+          cp gui/macos/Info.plist "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          lipo -info "$APP/Contents/MacOS/warpscout-gui"
+
+          NAME="warpscout_gui_${VERSION}_macos_universal"
+          COPYFILE_DISABLE=1 tar czf "${NAME}.tar.gz" -C pkg Warpscout.app
+          echo "ASSET=${NAME}.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, build-gui, build-gui-macos]
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Ensure release tag exists
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          TAG="$RELEASE_TAG"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            TAG_COMMIT=$(git rev-list -n 1 "$TAG")
+            if [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
+              echo "Tag $TAG already exists at $TAG_COMMIT, not $GITHUB_SHA; choose a new version." >&2
+              exit 1
+            fi
+            exit 0
+          fi
+          git tag -a "$TAG" -m "Warpscout ${TAG#v}" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
       - name: Release notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          TAG="$RELEASE_TAG"
           # checkout writes a lightweight tag over the pushed one, which has no
           # body at all - refetch to get the annotated object back.
-          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-          PREV=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
-          RANGE="${PREV:+$PREV..}${GITHUB_REF_NAME}"
-          NOTE=$(git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME")
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          PREV=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          RANGE="${PREV:+$PREV..}${TAG}"
+          NOTE=$(git tag -l --format='%(contents:body)' "$TAG")
           {
             [ -n "$NOTE" ] && printf '%s\n\n' "$NOTE"
             echo "## Commits"
@@ -90,7 +237,7 @@ jobs:
               "$RANGE"
             echo
             gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-              -f tag_name="${GITHUB_REF_NAME}" ${PREV:+-f previous_tag_name="$PREV"} \
+              -f tag_name="$TAG" ${PREV:+-f previous_tag_name="$PREV"} \
               --jq .body | sed -n '/^## New Contributors/,$p'
           } > body.md
 
@@ -101,5 +248,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          overwrite_files: true
           files: dist/*
           body_path: body.md
