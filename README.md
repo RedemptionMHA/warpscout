@@ -69,20 +69,3 @@ Pushing a tag also works:
 git tag v0.19.1
 git push origin v0.19.1
 ```
-
-## Update the core from upstream
-
-Keep your fork as `origin` and add the original repo once:
-
-```sh
-git remote add upstream https://github.com/vernette/warpscout.git
-```
-
-Then merge the latest core:
-
-```sh
-git fetch upstream
-git merge upstream/master
-```
-
-Resolve conflicts if any, test, commit, and create a new release.
